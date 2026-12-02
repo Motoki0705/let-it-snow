@@ -75,6 +75,66 @@ def match_cfg(guidance, video, loss, grad, scaler, step, before):
         )
 
 
+def compare_vae_stripes(guidance, video, scaler, step, rows, effect):
+    # Lock the sampled latent, diffusion timestep and noise across the pair.
+    rng = rng_state()
+    samples = []
+    try:
+        for stripe_rows in (0, rows):
+            started = monotonic()
+            for conv in guidance.striped_convs:
+                conv.rows = stripe_rows
+            restore_rng(rng)
+            torch.cuda.empty_cache()
+            torch.cuda.reset_peak_memory_stats()
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.float16):
+                latent = guidance.encode_sds_latents(video).float().cpu()
+            restore_rng(rng)
+            loss, grad = guidance.pixel_gradient(video, scaler, step)
+            samples.append((latent, loss.item(), grad.float().cpu().flatten()))
+            print(
+                json.dumps(
+                    {
+                        "event": "vae_stripe_trial",
+                        "effect": effect,
+                        "rows": stripe_rows,
+                        "seconds": monotonic() - started,
+                        "torch_allocated_bytes": torch.cuda.max_memory_allocated(),
+                        "torch_reserved_bytes": torch.cuda.max_memory_reserved(),
+                    }
+                ),
+                flush=True,
+            )
+            del grad
+    finally:
+        for conv in guidance.striped_convs:
+            conv.rows = rows
+        restore_rng(rng)
+    (base_latent, base_loss, base_grad), (latent, loss, grad) = samples
+    relative_latent = ((base_latent - latent).norm() / base_latent.norm()).item()
+    relative_grad = ((base_grad - grad).norm() / base_grad.norm()).item()
+    cosine = torch.nn.functional.cosine_similarity(base_grad, grad, dim=0).item()
+    print(
+        json.dumps(
+            {
+                "event": "vae_stripe_comparison",
+                "effect": effect,
+                "rows": rows,
+                "latent_relative_l2": relative_latent,
+                "rgb_gradient_relative_l2": relative_grad,
+                "rgb_gradient_cosine": cosine,
+                "losses": [base_loss, loss],
+            },
+            allow_nan=False,
+        ),
+        flush=True,
+    )
+    if relative_latent > 0.005 or relative_grad > 0.05 or cosine < 0.999:
+        raise ValueError(
+            "Striped VAE did not meet the latent and RGB-gradient parity limits"
+        )
+
+
 def train(args):
     effect_config, _ = fixed_config(args.config)
     effect = fixed_effect(
@@ -123,8 +183,42 @@ def train(args):
         "attention_slicing": args.attention_slicing,
         "host_activations": args.host_activations,
     }
+    if args.vae_stripe_rows:
+        plan["vae_stripe_rows"] = args.vae_stripe_rows
     if args.checkpoint.exists() != args.resume:
         raise ValueError("An existing SDS checkpoint requires --resume")
+
+    if args.validate_only:
+        for view in views:
+            view.tensors("cpu")
+            view.background("cpu")
+        start = args.clip_start if args.clip_start is not None else 0
+        for tick in range(start, start + frames):
+            effect.tracks.get_moving_data(tick)
+        embeddings = torch.load(
+            args.embedding_cache, map_location="cpu", weights_only=True
+        )
+        if embeddings["key"] != {
+            "model": MODEL_ID,
+            "revision": MODEL_REVISION,
+            "dtype": "bfloat16",
+            "prompt": prompt,
+            "negative_prompt": args.negative_prompt,
+        }:
+            raise ValueError("T5 input does not match the fixed prompt and model")
+        print(
+            json.dumps(
+                {
+                    "event": "sds_input_preflight",
+                    "plan": plan,
+                    "checkpoint": str(args.checkpoint),
+                    "parity": args.compare_vae_stripes,
+                    "view_count": len(views),
+                }
+            ),
+            flush=True,
+        )
+        return
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -179,6 +273,11 @@ def train(args):
                     )
                 ]
             )[None]
+        if args.compare_vae_stripes:
+            compare_vae_stripes(
+                guidance, video, scaler, step, args.vae_stripe_rows, effect.name
+            )
+            return
         before_cfg = rng_state() if args.compare_cfg and step == step_start else None
         loss, grad = guidance.pixel_gradient(video, scaler, step)
         if before_cfg is not None:
@@ -267,4 +366,19 @@ def main(argv):
         "--clip-start", type=int, help="Fixed representative tick for a bounded smoke"
     )
     p.add_argument("--compare-cfg", action="store_true")
-    train(p.parse_args(argv))
+    p.add_argument("--vae-stripe-rows", type=int, default=0)
+    p.add_argument("--compare-vae-stripes", action="store_true")
+    p.add_argument("--validate-only", action="store_true")
+    args = p.parse_args(argv)
+    if args.vae_stripe_rows < 0 or (args.vae_stripe_rows and args.vae_tiling):
+        p.error("VAE stripe rows must be nonnegative and exclusive with VAE tiling")
+    if args.compare_vae_stripes and not (
+        args.small_fixture
+        and args.vae_stripe_rows
+        and not args.compare_cfg
+        and args.cfg_execution == "batch"
+    ):
+        p.error(
+            "VAE stripe parity requires a small fixture, positive rows and batch CFG"
+        )
+    train(args)

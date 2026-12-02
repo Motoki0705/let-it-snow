@@ -11,6 +11,7 @@ from torch.utils.checkpoint import checkpoint
 
 from guidance.cogvideox_guidance import CogVideoXDirectGuidance
 from weather_io import MODEL_ID, MODEL_REVISION, atomic_write
+from weather_vae import StripedConv3d
 
 
 def configure_vae_frame_batch(vae, frames):
@@ -129,6 +130,12 @@ class FixedWeatherGuidance(CogVideoXDirectGuidance):
         self.pipe.vae.eval().requires_grad_(False)
         self.pipe.transformer.eval().requires_grad_(False)
         configure_vae_frame_batch(self.pipe.vae, self.num_frames)
+        self.striped_convs = []
+        if args.vae_stripe_rows:
+            for layer in self.pipe.vae.encoder.modules():
+                if isinstance(layer, CogVideoXCausalConv3d):
+                    layer.conv = StripedConv3d(layer.conv, args.vae_stripe_rows)
+                    self.striped_convs.append(layer.conv)
         if args.vae_checkpoint:
             encoder = self.pipe.vae.encoder
             encoder.down_blocks = torch.nn.ModuleList(

@@ -614,6 +614,12 @@ class CogVideoXDirectGuidance:
                 )
                 self.bridge_embeddings = self.bridge_embeddings.cpu()
 
+    def encode_sds_latents(self, rgb):
+        video_vae = (rgb * 2.0 - 1.0).to(self.pipe.vae.dtype).permute(0, 2, 1, 3, 4)
+        posterior = self.pipe.vae.encode(video_vae).latent_dist
+        latents = posterior.sample() * self.pipe.vae.config.scaling_factor
+        return latents.permute(0, 2, 1, 3, 4)
+
     def __call__(
         self,
         rgb_BCHW: torch.Tensor = None,
@@ -639,17 +645,7 @@ class CogVideoXDirectGuidance:
         """
         batch_size = 1
 
-        # Normalize video to [-1, 1]
-        video_vae = rgb_BCHW * 2.0 - 1.0
-
-        # Encode video to latents using VAE
-        # VAE expects (B, C, T, H, W) format
-        video_for_vae = video_vae.to(self.pipe.vae.dtype)
-        video_for_vae = video_for_vae.permute(0, 2, 1, 3, 4)
-        latents_dist = self.pipe.vae.encode(video_for_vae).latent_dist
-        latents = latents_dist.sample() * self.pipe.vae.config.scaling_factor
-        # Convert to transformer format: (B, C, T, H, W) -> (B, T, C, H, W)
-        latents = latents.permute(0, 2, 1, 3, 4)
+        latents = self.encode_sds_latents(rgb_BCHW)
 
         # Duplicate final frame latents (no gradients) if fewer frames than expected
         if num_frames < self.num_frames:
