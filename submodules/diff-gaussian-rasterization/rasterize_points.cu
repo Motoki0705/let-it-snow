@@ -32,7 +32,7 @@ std::function<char*(size_t N)> resizeFunctional(torch::Tensor& t) {
     return lambda;
 }
 
-std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 RasterizeGaussiansCUDA(
 	const torch::Tensor& background,
 	const torch::Tensor& means3D,
@@ -55,6 +55,9 @@ RasterizeGaussiansCUDA(
 	const int degree,
 	const torch::Tensor& campos,
 	const bool prefiltered,
+	const torch::Tensor& proxy_z,
+	const bool return_transmittance,
+	const float z_near, const float z_far,
 	const bool debug)
 {
   if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
@@ -82,7 +85,13 @@ RasterizeGaussiansCUDA(
   std::function<char*(size_t)> binningFunc = resizeFunctional(binningBuffer);
   std::function<char*(size_t)> imgFunc = resizeFunctional(imgBuffer);
 
-  torch::Tensor out_feat = torch::full({H, W, NUM_FEAT_CHANNELS}, 0.0, fp16_opts);
+  torch::Tensor out_feat = return_transmittance && !render_features
+      ? torch::empty({0, 0, 0}, fp16_opts)
+      : torch::full({H, W, NUM_FEAT_CHANNELS}, 0.0, fp16_opts);
+  torch::Tensor out_transmittance = return_transmittance
+      ? torch::ones({H, W}, float_opts) : torch::empty({0}, float_opts);
+  TORCH_CHECK(proxy_z.numel() == 0 || (proxy_z.is_cuda() && proxy_z.scalar_type() == torch::kFloat32
+      && proxy_z.dim() == 2 && proxy_z.size(0) == H && proxy_z.size(1) == W), "Expected HxW CUDA float32 proxy Z");
 
   torch::Tensor out_gaussian_idx = torch::empty({0}, int_opts);
   if (render_gaussian_idx) {
@@ -124,13 +133,15 @@ RasterizeGaussiansCUDA(
 		(__half*)out_feat.contiguous().data<at::Half>(),
 		out_gaussian_idx.contiguous().data<int>(),
 		out_depth.contiguous().data<float>(),
+		proxy_z.numel() ? proxy_z.contiguous().data_ptr<float>() : nullptr,
+		return_transmittance ? out_transmittance.data_ptr<float>() : nullptr,
+		z_near, z_far,
 		radii.contiguous().data<int>(),
 		debug);
 	  
-	  return std::make_tuple(rendered, out_color, out_feat, out_depth, out_gaussian_idx, radii, geomBuffer, binningBuffer, imgBuffer);
-  } else {
-	  return std::make_tuple(rendered, out_color, out_feat, out_depth, out_gaussian_idx, radii, geomBuffer, binningBuffer, imgBuffer);
   }
+  return std::make_tuple(rendered, out_color, out_feat, out_depth, out_gaussian_idx, radii,
+                         geomBuffer, binningBuffer, imgBuffer, out_transmittance);
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
@@ -151,6 +162,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
     const torch::Tensor& dL_dout_color,
 	const torch::Tensor& dL_dout_feat,
 	const torch::Tensor& dl_dout_depth,
+	const torch::Tensor& dl_dout_transmittance,
 	const torch::Tensor& sh,
 	const int degree,
 	const torch::Tensor& campos,
@@ -209,6 +221,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  dL_dout_color.contiguous().data<float>(),
 	  (__half*)dL_dout_feat.contiguous().data<at::Half>(),
 	  dl_dout_depth.contiguous().data<float>(),
+	  dl_dout_transmittance.numel() ? dl_dout_transmittance.contiguous().data_ptr<float>() : nullptr,
 	  dL_dmeans2D.contiguous().data<float>(),
 	  dL_dconic.contiguous().data<float>(),  
 	  dL_dopacity.contiguous().data<float>(),

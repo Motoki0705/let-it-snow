@@ -962,3 +962,10 @@ class RainEffectRenderer():
                     "visibility_filter" : radii > 0,
                     "radii": radii}
     
+
+
+from effects.moving_weather import MovingWeather
+
+
+class FixedRainEffectRenderer(MovingWeather):
+    effect = "rain"

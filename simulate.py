@@ -10,6 +10,7 @@ Usage:
 """
 
 import os
+import sys
 import json
 import pickle
 import numpy as np
@@ -18,10 +19,8 @@ from tqdm import trange
 from argparse import ArgumentParser
 
 from arguments import ModelParams, get_combined_args
-from scene.gaussian_model import GaussianModel
 from utils.system_utils import searchForMaxIteration
 from taichi_elements.engine.mpm_solver import MPMSolver
-import open3d as o3d
 
 GROUND_Y = 0.05
 
@@ -65,7 +64,7 @@ def rotation_matrix_to_quaternion(R):
 # Particle emission
 # ---------------------------------------------------------------------------
 
-def emit_particles(mpm, material_type, sim_cfg):
+def emit_particles(mpm, material_type, sim_cfg, *, rng=None, horizontal_bounds=None):
     """Emit particles according to the simulation config.
 
     For most effects particles are spawned in a plane near the top of the
@@ -78,19 +77,22 @@ def emit_particles(mpm, material_type, sim_cfg):
 
     # Determine emission region: fog fills the volume, others rain from above.
     is_volumetric = abs(init_vel[1]) < 0.01  # near-zero vertical velocity
-    x = np.random.uniform(0.05, 0.95, n)
+    if rng is None:
+        rng = np.random
+    low, high = ([0.05] * 3, [0.95] * 3) if horizontal_bounds is None else horizontal_bounds
+    x = rng.uniform(low[0], high[0], n)
     if is_volumetric:
-        y = np.random.uniform(0.05, 0.95, n)
+        y = rng.uniform(0.05, 0.95, n)
     else:
-        y = np.random.uniform(0.80, 0.95, n)
-    z = np.random.uniform(0.05, 0.95, n)
+        y = rng.uniform(0.80, 0.95, n)
+    z = rng.uniform(low[2], high[2], n)
 
     points = np.stack([x, y, z], axis=1)
 
     # Per-particle velocity with configured variation
-    vel_x = init_vel[0] + np.random.uniform(vel_var[0][0], vel_var[0][1], n)
-    vel_y = init_vel[1] + np.random.uniform(vel_var[1][0], vel_var[1][1], n)
-    vel_z = init_vel[2] + np.random.uniform(vel_var[2][0], vel_var[2][1], n)
+    vel_x = init_vel[0] + rng.uniform(vel_var[0][0], vel_var[0][1], n)
+    vel_y = init_vel[1] + rng.uniform(vel_var[1][0], vel_var[1][1], n)
+    vel_z = init_vel[2] + rng.uniform(vel_var[2][0], vel_var[2][1], n)
 
     velocity = np.stack([vel_x, vel_y, vel_z], axis=1)
 
@@ -121,6 +123,9 @@ def resolve_material(material_name):
 def simulate(dataset, config, output_dir, mesh_path, num_steps_override=None,
              enable_gui=False, mpm_step_size=4e-3):
     """Run the full MPM simulation driven by *config* (parsed JSON dict)."""
+
+    import open3d as o3d
+    from scene.gaussian_model import GaussianModel
 
     sim_cfg = config["simulation"]
 
@@ -318,6 +323,11 @@ def simulate(dataset, config, output_dir, mesh_path, num_steps_override=None,
 # -----------------------------------------------------------------------
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--fixed-weather"]:
+        from weather_simulate import main
+        main(sys.argv[2:])
+        sys.exit(0)
+
     parser = ArgumentParser(description="Unified weather simulation for 3DGS scenes")
     model = ModelParams(parser, sentinel=True)
 

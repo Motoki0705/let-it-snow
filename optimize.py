@@ -5,6 +5,7 @@ using Video-SDS (CogVideoX-2B) with physics guidance losses.
 """
 
 import os
+import sys
 import argparse
 import imageio
 import torch
@@ -264,12 +265,13 @@ def main():
     guidance_group.add_argument("--sds_variant", type=str, default="sds",
                                 choices=['sds', 'nfsd', 'cfgpp', 'nfsd+cfgpp'])
     guidance_group.add_argument("--num_frames", type=int, default=9)
-    guidance_group.add_argument("--enable_model_cpu_offload", action="store_true", default=True)
+    offload_group = guidance_group.add_mutually_exclusive_group()
+    offload_group.add_argument("--enable_model_cpu_offload", action="store_true")
+    offload_group.add_argument("--enable_sequential_cpu_offload", action="store_true")
     guidance_group.add_argument("--enable_attention_slicing", action="store_true", default=True)
     guidance_group.add_argument("--enable_vae_slicing", action="store_true", default=True)
     guidance_group.add_argument("--enable_vae_tiling", action="store_true")
     guidance_group.add_argument("--enable_vae_gradient_checkpointing", action="store_true", default=True)
-    guidance_group.add_argument("--enable_sequential_cpu_offload", action="store_true")
 
     train_group = parser.add_argument_group("Training")
     train_group.add_argument("--seed", type=int, default=42)
@@ -323,7 +325,7 @@ def main():
         "gpu_size": args.gpu_size, "guidance_scale": args.guidance_scale,
         "min_step": args.min_step, "max_step": args.max_step,
         "sds_variant": args.sds_variant, "num_frames": args.num_frames, "mode": "t2v",
-        "enable_model_cpu_offload": args.enable_model_cpu_offload,
+        "enable_model_cpu_offload": not args.enable_sequential_cpu_offload,
         "enable_attention_slicing": args.enable_attention_slicing,
         "enable_vae_slicing": args.enable_vae_slicing,
         "enable_vae_tiling": args.enable_vae_tiling,
@@ -522,4 +524,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--fixed-weather"]:
+        from weather_optimize import main as fixed_main
+        fixed_main(sys.argv[2:])
+    else:
+        main()

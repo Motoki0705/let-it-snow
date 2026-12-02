@@ -30,10 +30,14 @@ def loadCam(args, id, cam_info, resolution_scale):
 
     gt_image = PILtoTorch(cam_info.image, resolution)[:3, ...]
 
+    principal_ndc = (0.0, 0.0)
+    if cam_info.principal_point is not None:
+        cx, cy = cam_info.principal_point
+        principal_ndc = (2 * (cx + 0.5) / orig_w - 1, 2 * (cy + 0.5) / orig_h - 1)
     return Camera(colmap_id=cam_info.uid, R=cam_info.R, T=cam_info.T,
                   FoVx=cam_info.FovX, FoVy=cam_info.FovY,
                   image=gt_image, gt_alpha_mask=None,
-                  image_name=cam_info.image_name, uid=id, data_device=args.data_device,
+                  image_name=cam_info.image_name, uid=id, data_device=args.data_device, principal_ndc=principal_ndc,
 )
 
 def cameraList_from_camInfos(cam_infos, resolution_scale, args):

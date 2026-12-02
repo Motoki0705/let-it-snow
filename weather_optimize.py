@@ -1,0 +1,270 @@
+"""Physics-guided Video-SDS for fixed-background rain and fog."""
+
+from argparse import ArgumentParser
+from pathlib import Path
+import json
+import random
+import resource
+from time import monotonic
+
+import numpy as np
+import torch
+
+from effects import fixed_effect
+from guidance.fixed_weather import FixedWeatherGuidance
+from weather_camera import linear_to_srgb, read_views
+from weather_io import fixed_config, MODEL_ID, MODEL_REVISION, sha256
+from weather_state import (
+    BASE_LR,
+    UPDATES,
+    diffusion_upper_step,
+    read_checkpoint,
+    restore_rng,
+    rng_state,
+    save_checkpoint,
+)
+
+
+NEGATIVE_PROMPT = "blurry, low quality, distorted, artifacts"
+
+
+def render_clip(effect, model, view, matrices, background, start, frames):
+    state = None
+    for tick in range(start, start + frames):
+        state, rgb, t, penalties = effect.render(view, matrices, tick, model, state)
+        state = state.detached()
+        yield linear_to_srgb(rgb + t * background), penalties
+
+
+def backward_clip(
+    effect, model, view, matrices, background, start, frames, grad, loss, scaler
+):
+    weights = background.new_tensor([0.1, 0.1, 0.1, 1.0, 1.0, 35.0])
+    regularizer = 0.0
+    for i, (rgb, penalties) in enumerate(
+        render_clip(effect, model, view, matrices, background, start, frames)
+    ):
+        reg = penalties @ weights / frames
+        regularizer += reg.detach().item()
+        if rgb.requires_grad:
+            torch.autograd.backward((rgb, scaler.scale(loss * reg)), (grad[0, i], None))
+    return regularizer
+
+
+def match_cfg(guidance, video, loss, grad, scaler, step, before):
+    after = rng_state()
+    reference = guidance.cfg_execution
+    other = "sequential" if reference == "batch" else "batch"
+    guidance.cfg_execution = other
+    try:
+        restore_rng(before)
+        other_loss, other_grad = guidance.pixel_gradient(video, scaler, step)
+    finally:
+        guidance.cfg_execution = reference
+        restore_rng(after)
+    comparison = {
+        "event": "cfg_comparison",
+        "executions": [reference, other],
+        "losses": [loss.item(), other_loss.item()],
+        "relative_rgb_gradient_l2": ((grad - other_grad).norm() / grad.norm()).item(),
+    }
+    print(json.dumps(comparison, allow_nan=False), flush=True)
+    if comparison["relative_rgb_gradient_l2"] > 0.05:
+        raise ValueError(
+            "Sequential and batch CFG input gradients differ by more than 5% relative L2"
+        )
+
+
+def train(args):
+    effect_config, _ = fixed_config(args.config)
+    effect = fixed_effect(
+        effect_config["effect"], args.tracks, args.config, bg_path=args.bg_path
+    )
+    _manifest, views = read_views(args.views)
+    width, height, frames = (352, 240, 5) if args.small_fixture else (720, 480, 9)
+    if any((v.width, v.height) != (width, height) for v in views):
+        raise ValueError(
+            f"SDS camera manifest must contain calibrated {width}x{height} inputs"
+        )
+    if not 1 <= args.stop_after <= UPDATES or args.checkpoint_interval < 1:
+        raise ValueError("Invalid update boundary")
+    last_start = effect.tracks.count - frames
+    if last_start < 0 or (
+        args.clip_start is not None and not 0 <= args.clip_start <= last_start
+    ):
+        raise ValueError("Track inventory does not support the requested clip")
+    prompt = effect_config["optimization"]["prompt_template"].format(
+        scene_description="outdoor tennis court"
+    )
+    if effect.name == "rain" and any(
+        term in prompt.lower() for term in ("wet", "puddle")
+    ):
+        raise ValueError("Do not condition fixed-background rain on wet surfaces")
+    plan = {
+        "config_sha256": sha256(args.config),
+        "tracks_sha256": effect.tracks.sha,
+        "views_sha256": sha256(args.views),
+        "effect": effect.name,
+        "seed": args.seed,
+        "model": MODEL_ID,
+        "revision": MODEL_REVISION,
+        "prompt": prompt,
+        "negative_prompt": args.negative_prompt,
+        "frames": frames,
+        "width": width,
+        "height": height,
+        "updates": UPDATES,
+        "clip_start": args.clip_start,
+        "offload": args.offload,
+        "cfg_execution": args.cfg_execution,
+        "vae_checkpoint": args.vae_checkpoint,
+        "vae_slicing": args.vae_slicing,
+        "vae_tiling": args.vae_tiling,
+        "attention_slicing": args.attention_slicing,
+        "host_activations": args.host_activations,
+    }
+    if args.checkpoint.exists() != args.resume:
+        raise ValueError("An existing SDS checkpoint requires --resume")
+
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    model = effect.model("cuda")
+    optimizer = torch.optim.Adam(model.parameters(), lr=BASE_LR)
+    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+        optimizer, T_max=UPDATES, eta_min=BASE_LR * 0.05
+    )
+    scaler = torch.amp.GradScaler("cuda", init_scale=128.0)
+    started = monotonic()
+    torch.cuda.reset_peak_memory_stats()
+    guidance = FixedWeatherGuidance(args, prompt, height, width)
+    print(
+        json.dumps(
+            {
+                "event": "sds_load",
+                "seconds": monotonic() - started,
+                "torch_allocated_bytes": torch.cuda.max_memory_allocated(),
+                "torch_reserved_bytes": torch.cuda.max_memory_reserved(),
+                "rss_peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            }
+        ),
+        flush=True,
+    )
+    step_start = (
+        read_checkpoint(args.checkpoint, plan, model, optimizer, scheduler, scaler)
+        if args.resume
+        else 1
+    )
+    if step_start > args.stop_after:
+        raise ValueError("SDS checkpoint has already reached the requested stop")
+    for step in range(step_start, args.stop_after + 1):
+        update_start = monotonic()
+        torch.cuda.reset_peak_memory_stats()
+        lr = scheduler.get_last_lr()[0]
+        guidance.max_step = diffusion_upper_step(step)
+        view = random.choice(views)
+        start = (
+            args.clip_start
+            if args.clip_start is not None
+            else random.randrange(last_start + 1)
+        )
+        matrices, background = view.tensors("cuda"), view.background("cuda")
+        optimizer.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            video = torch.stack(
+                [
+                    rgb
+                    for rgb, _ in render_clip(
+                        effect, model, view, matrices, background, start, frames
+                    )
+                ]
+            )[None]
+        before_cfg = rng_state() if args.compare_cfg and step == step_start else None
+        loss, grad = guidance.pixel_gradient(video, scaler, step)
+        if before_cfg is not None:
+            match_cfg(guidance, video, loss, grad, scaler, step, before_cfg)
+        reg = backward_clip(
+            effect, model, view, matrices, background, start, frames, grad, loss, scaler
+        )
+        scaler.unscale_(optimizer)
+        app = model.app_head.weight
+        phys = model.phys_head.weight
+        if app.grad is None or phys.grad is None:
+            raise RuntimeError("Video-SDS produced no moving Gaussian gradient")
+        app_norm, phys_norm = app.grad.norm().item(), phys.grad.norm().item()
+        if not np.isfinite([app_norm, phys_norm]).all() or app_norm + phys_norm == 0:
+            raise FloatingPointError(
+                "Video-SDS particle gradients are nonfinite or all zero"
+            )
+        weight_before = app.detach().clone()
+        opt_step = optimizer.state[app].get("step", torch.zeros(())).item()
+        previous_scale = scaler.get_scale()
+        scaler.step(optimizer)
+        scaler.update()
+        completed = (
+            optimizer.state[app].get("step", torch.zeros(())).item() == opt_step + 1
+        )
+        updated = not torch.equal(app.detach(), weight_before)
+        torch.cuda.synchronize()
+        evidence = {
+            "event": "sds_update",
+            "step": step,
+            "clip_start": start,
+            "view": view.id,
+            "effect": effect.name,
+            "loss_sds": loss.item(),
+            "weighted_physics_and_appearance": reg,
+            "timestep_max": guidance.max_step,
+            "lr": lr,
+            "app_grad_norm": app_norm,
+            "motion_grad_norm": phys_norm,
+            "rgb_grad_norm": grad.norm().item() / previous_scale,
+            "scaler_before": previous_scale,
+            "scaler_after": scaler.get_scale(),
+            "optimizer_step": completed,
+            "appearance_weights_changed": updated,
+            "torch_allocated_bytes": torch.cuda.max_memory_allocated(),
+            "torch_reserved_bytes": torch.cuda.max_memory_reserved(),
+            "rss_peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            "seconds": monotonic() - update_start,
+        }
+        print(json.dumps(evidence, allow_nan=False), flush=True)
+        if not completed or not updated:
+            raise FloatingPointError(
+                "GradScaler skipped the update or appearance weights did not change"
+            )
+        scheduler.step()
+        if step % args.checkpoint_interval == 0 or step == args.stop_after:
+            save_checkpoint(
+                args.checkpoint, model, optimizer, scheduler, scaler, plan, step
+            )
+
+
+def main(argv):
+    p = ArgumentParser(description=__doc__)
+    p.add_argument("--config", type=Path, required=True)
+    p.add_argument("--tracks", type=Path, required=True)
+    p.add_argument("--views", type=Path, required=True)
+    p.add_argument("--checkpoint", type=Path, required=True)
+    p.add_argument("--embedding-cache", type=Path, required=True)
+    p.add_argument("--bg_path", default="")
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--stop-after", type=int, default=UPDATES)
+    p.add_argument("--checkpoint-interval", type=int, default=25)
+    p.add_argument("--resume", action="store_true")
+    p.add_argument("--negative-prompt", default=NEGATIVE_PROMPT)
+    p.add_argument(
+        "--offload", choices=("model", "sequential", "none"), default="model"
+    )
+    p.add_argument("--cfg-execution", choices=("batch", "sequential"), default="batch")
+    p.add_argument("--vae-checkpoint", action="store_true")
+    p.add_argument("--vae-tiling", action="store_true")
+    p.add_argument("--vae-slicing", action="store_true")
+    p.add_argument("--attention-slicing", action="store_true")
+    p.add_argument("--host-activations", action="store_true")
+    p.add_argument("--small-fixture", action="store_true")
+    p.add_argument(
+        "--clip-start", type=int, help="Fixed representative tick for a bounded smoke"
+    )
+    p.add_argument("--compare-cfg", action="store_true")
+    train(p.parse_args(argv))

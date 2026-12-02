@@ -21,6 +21,6 @@
     "active_threshold": 0.001
   },
   "optimization": {
-    "prompt_template": "Rain falling in a {scene_description}, wettening the surfaces. Photorealistic, high detail"
+    "prompt_template": "Rain falling in a {scene_description}. Photorealistic, high detail"
   }
 }

@@ -101,12 +101,13 @@ class GaussianMatrices(nn.Module):
         nn.init.zeros_(self.phys_head.weight)
         nn.init.zeros_(self.phys_head.bias)
 
-    def get_initial_state(self):
+    def get_initial_state(self, count=None):
+        rows = slice(count)
         return {
-            "opacity": self.original_opacities_logit.clone(),
-            "scale": self.original_scales_log.clone(),
-            "color": self.original_colors.clone(),
-            "rotation": self.original_rotations.clone()
+            "opacity": self.original_opacities_logit[rows].clone(),
+            "scale": self.original_scales_log[rows].clone(),
+            "color": self.original_colors[rows].clone(),
+            "rotation": self.original_rotations[rows].clone()
         }
 
     def step(self, mask, t,

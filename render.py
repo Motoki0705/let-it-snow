@@ -5,6 +5,7 @@ with recurrent state passing.
 """
 
 import os
+import sys
 import argparse
 import imageio
 import torch
@@ -260,4 +261,9 @@ def main():
 
 
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--fixed-weather"]:
+        from weather_render import main
+        main(sys.argv[2:])
+        sys.exit(0)
+
     main()

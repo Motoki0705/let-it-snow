@@ -220,6 +220,9 @@ int CudaRasterizer::Rasterizer::forward(
 	__half* out_feat,
 	int* out_gaussian_idx,
 	float* out_depth,
+	const float* proxy_z,
+	float* out_transmittance,
+	float z_near, float z_far,
 	int* radii,
 	bool debug)
 {
@@ -278,7 +281,7 @@ int CudaRasterizer::Rasterizer::forward(
 		geomState.conic_opacity,
 		tile_grid,
 		geomState.tiles_touched,
-		prefiltered
+		prefiltered, z_near, z_far
 	), debug)
 
 	// Compute prefix sum over full list of touched tile counts by Gaussians
@@ -351,7 +354,7 @@ int CudaRasterizer::Rasterizer::forward(
 		out_color,
 		out_feat,
 		out_gaussian_idx,
-		out_depth), debug)
+		out_depth, proxy_z, out_transmittance), debug)
 
 	return num_rendered;
 }
@@ -381,6 +384,7 @@ void CudaRasterizer::Rasterizer::backward(
 	const float* dL_dpix,
 	const __half* dL_dfeat,
 	const float* dL_ddepth,
+	const float* dL_dtransmittance,
 	float* dL_dmean2D,
 	float* dL_dconic,
 	float* dL_dopacity,
@@ -429,6 +433,7 @@ void CudaRasterizer::Rasterizer::backward(
 		dL_dpix,
 		dL_dfeat,
 		dL_ddepth,
+		dL_dtransmittance,
 		(float3*)dL_dmean2D,
 		(float4*)dL_dconic,
 		dL_dopacity,

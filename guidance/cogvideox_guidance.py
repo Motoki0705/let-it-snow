@@ -261,6 +261,13 @@ class CogVideoXDirectGuidance:
         )
         return noisy_samples
 
+    def predict_cfg(self, latents, embeddings, timesteps, rotary):
+        return self.pipe.transformer(
+            hidden_states=latents.to(self.pipe.transformer.dtype),
+            encoder_hidden_states=embeddings.to(self.pipe.transformer.dtype),
+            timestep=timesteps, image_rotary_emb=rotary, return_dict=False,
+        )[0]
+
     def compute_grad_sds(self, latents, text_embeddings, t):
         """
         Compute SDS gradient with support for multiple variants:
@@ -293,16 +300,7 @@ class CogVideoXDirectGuidance:
                     )
                 )
 
-            # Predict v-prediction with CogVideoX transformer
-            v_pred = self.pipe.transformer(
-                hidden_states=latent_model_input.to(self.pipe.transformer.dtype),
-                encoder_hidden_states=text_embeddings.to(
-                    self.pipe.transformer.dtype
-                ),
-                timestep=t_input,
-                image_rotary_emb=image_rotary_emb,
-                return_dict=False,
-            )[0]
+            v_pred = self.predict_cfg(latent_model_input, text_embeddings, t_input, image_rotary_emb)
 
             v_pred = v_pred.to(torch.float32)
 
@@ -345,7 +343,11 @@ class CogVideoXDirectGuidance:
         else:
             raise ValueError(f"Unknown SDS variant: {self.sds_variant}")
 
-        grad = torch.nan_to_num(grad)
+        if getattr(self, "strict_gradient", False):
+            if not torch.isfinite(grad).all():
+                raise FloatingPointError("Nonfinite Video-SDS latent gradient")
+        else:
+            grad = torch.nan_to_num(grad)
         grad = grad.to(latents.dtype)
 
         return grad
@@ -599,7 +601,7 @@ class CogVideoXDirectGuidance:
             self.text_embeddings = self.encode_prompt_with_pipe(
                 prompt, negative_prompt
             )
-            self.text_embeddings.cpu()
+            self.text_embeddings = self.text_embeddings.cpu()
 
             if "bridge" in self.sds_variant:
                 source = (

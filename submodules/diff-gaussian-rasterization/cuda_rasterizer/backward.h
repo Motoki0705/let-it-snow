@@ -36,6 +36,7 @@ namespace BACKWARD
 		const float* dL_dpixels,
 		const __half* dL_dfeat,
 		const float* dL_ddepth,
+	const float* dL_dtransmittance,
 		float3* dL_dmean2D,
 		float4* dL_dconic2D,
 		float* dL_dopacity,

@@ -20,7 +20,7 @@ class Camera(nn.Module):
                  trans=np.array([0.0, 0.0, 0.0]), scale=1.0, data_device = "cuda",
                  feat_path=None, feat_chw=None, dino_feat_path=None, dino_feat_chw=None,
                  depth=None, mask=None, depth_scaling_factor=None, depth_cutoff=3.0,
-                 part_feat_chw=None
+                 part_feat_chw=None, principal_ndc=(0.0, 0.0)
                  ):
         super(Camera, self).__init__()
 
@@ -76,7 +76,9 @@ class Camera(nn.Module):
         self.scale = scale
 
         self.world_view_transform = torch.tensor(getWorld2View2(R, T, trans, scale)).transpose(0, 1).cuda()
-        self.projection_matrix = getProjectionMatrix(znear=self.znear, zfar=self.zfar, fovX=self.FoVx, fovY=self.FoVy).transpose(0,1).cuda()
+        projection = getProjectionMatrix(znear=self.znear, zfar=self.zfar, fovX=self.FoVx, fovY=self.FoVy)
+        projection[0, 2], projection[1, 2] = principal_ndc
+        self.projection_matrix = projection.T.contiguous().cuda()
         self.full_proj_transform = (self.world_view_transform.unsqueeze(0).bmm(self.projection_matrix.unsqueeze(0))).squeeze(0)
         self.camera_center = self.world_view_transform.inverse()[3, :3]
     

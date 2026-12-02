@@ -33,7 +33,7 @@ def rasterize_gaussians(
     cov3Ds_precomp,
     raster_settings,
 ):
-    return _RasterizeGaussians.apply(
+    result = _RasterizeGaussians.apply(
         means3D,
         means2D,
         sh,
@@ -45,6 +45,8 @@ def rasterize_gaussians(
         cov3Ds_precomp,
         raster_settings,
     )
+
+    return result if raster_settings.return_transmittance else result[:-1]
 
 class _RasterizeGaussians(torch.autograd.Function):
     @staticmethod
@@ -86,6 +88,10 @@ class _RasterizeGaussians(torch.autograd.Function):
             raster_settings.sh_degree,
             raster_settings.campos,
             raster_settings.prefiltered,
+            raster_settings.proxy_z if raster_settings.proxy_z is not None else means3D.new_empty(0),
+            raster_settings.return_transmittance,
+            raster_settings.z_near,
+            raster_settings.z_far,
             raster_settings.debug
         )
 
@@ -95,13 +101,13 @@ class _RasterizeGaussians(torch.autograd.Function):
         if raster_settings.debug:
             cpu_args = cpu_deep_copy_tuple(args) # Copy them before they can be corrupted
             try:
-                num_rendered, color, rendered_feat_hwc, rendered_depth_hw, rendered_gaussian_idx_hwn, radii, geomBuffer, binningBuffer, imgBuffer = _C.rasterize_gaussians(*args)
+                num_rendered, color, rendered_feat_hwc, rendered_depth_hw, rendered_gaussian_idx_hwn, radii, geomBuffer, binningBuffer, imgBuffer, transmittance = _C.rasterize_gaussians(*args)
             except Exception as ex:
                 torch.save(cpu_args, "snapshot_fw.dump")
                 print("\nAn error occured in forward. Please forward snapshot_fw.dump for debugging.")
                 raise ex
         else:
-            num_rendered, color, rendered_feat_hwc, rendered_depth_hw, rendered_gaussian_idx_hwn, radii, geomBuffer, binningBuffer, imgBuffer = _C.rasterize_gaussians(*args)
+            num_rendered, color, rendered_feat_hwc, rendered_depth_hw, rendered_gaussian_idx_hwn, radii, geomBuffer, binningBuffer, imgBuffer, transmittance = _C.rasterize_gaussians(*args)
         
         # debugging
         # assert not torch.isnan(rendered_feat_hwc).any()
@@ -117,10 +123,10 @@ class _RasterizeGaussians(torch.autograd.Function):
         if PROFILING_PRINT:
             print("Rasterization forward took {} seconds".format(time_elapsed))
 
-        return color, rendered_feat, rendered_depth_hw, rendered_gaussian_idx_hwn, radii
+        return color, rendered_feat, rendered_depth_hw, rendered_gaussian_idx_hwn, radii, transmittance
 
     @staticmethod
-    def backward(ctx, grad_out_color, grad_out_feat, grad_out_depth, grad_out_gaussian_idx, grad_out_radii):
+    def backward(ctx, grad_out_color, grad_out_feat, grad_out_depth, grad_out_gaussian_idx, grad_out_radii, grad_out_transmittance):
 
         # Restore necessary values from context
         num_rendered = ctx.num_rendered
@@ -144,6 +150,7 @@ class _RasterizeGaussians(torch.autograd.Function):
                 grad_out_color,
                 grad_out_feat.half(),  # TODO(roger): unify data type
                 grad_out_depth,
+                grad_out_transmittance,
                 sh, 
                 raster_settings.sh_degree, 
                 raster_settings.campos,
@@ -177,7 +184,7 @@ class _RasterizeGaussians(torch.autograd.Function):
             grad_means2D,
             grad_sh,
             grad_colors_precomp,
-            grad_distill_feats.float(),  # TODO(roger): unify data type
+            grad_distill_feats.float() if raster_settings.render_features else None,
             grad_opacities,
             grad_scales,
             grad_rotations,
@@ -207,6 +214,10 @@ class GaussianRasterizationSettings(NamedTuple):
     render_features : bool = False
     render_gaussian_idx : bool = False
     render_depth : bool = False
+    proxy_z : torch.Tensor | None = None
+    return_transmittance : bool = False
+    z_near : float = 0.2
+    z_far : float = float("inf")
 
 class GaussianRasterizer(nn.Module):
     def __init__(self, raster_settings):

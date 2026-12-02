@@ -56,6 +56,9 @@ namespace CudaRasterizer
 			__half* out_feat,
 			int* out_gaussian_idx,
 			float* out_depth,
+	const float* proxy_z,
+	float* out_transmittance,
+	float z_near, float z_far,
 			int* radii = nullptr,
 			bool debug = false);
 
@@ -82,6 +85,7 @@ namespace CudaRasterizer
 			const float* dL_dpix,
 			const __half* dL_dfeat,
 			const float* dL_ddepth,
+	const float* dL_dtransmittance,
 			float* dL_dmean2D,
 			float* dL_dconic,
 			float* dL_dopacity,

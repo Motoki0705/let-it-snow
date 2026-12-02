@@ -177,7 +177,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	float4* conic_opacity,
 	const dim3 grid,
 	uint32_t* tiles_touched,
-	bool prefiltered)
+	bool prefiltered, float z_near, float z_far)
 {
 	auto idx = cg::this_grid().thread_rank();
 	if (idx >= P)
@@ -190,7 +190,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
 
 	// Perform near culling, quit if outside.
 	float3 p_view;
-	if (!in_frustum(idx, orig_points, viewmatrix, projmatrix, prefiltered, p_view))
+	if (!in_frustum(idx, orig_points, viewmatrix, projmatrix, prefiltered, p_view, z_near, z_far))
 		return;
 
 	// Transform point by projecting
@@ -275,7 +275,8 @@ renderCUDA(
 	float* __restrict__ out_color,
 	__half* __restrict__ out_feat,
 	int* __restrict__ out_gaussian_idx,
-	float* __restrict__ out_depth)
+	float* __restrict__ out_depth,
+	const float* __restrict__ proxy_z, float* __restrict__ out_transmittance)
 {
 	// Identify current tile and associated min/max pixel range.
 	auto block = cg::this_thread_block();
@@ -296,6 +297,7 @@ renderCUDA(
 	bool inside = pix.x < W&& pix.y < H;
 	// Done threads can help with fetching, but don't rasterize
 	bool done = !inside;
+	const float cutoff = proxy_z != nullptr && inside ? proxy_z[pix_id] : CUDART_INF_F;
 
 	// Load start/end range of IDs to process in bit sorted list.
 	uint2 range = ranges[block.group_index().y * horizontal_blocks + block.group_index().x];
@@ -342,6 +344,11 @@ renderCUDA(
 		{
 			// Keep track of current position in range
 			contributor++;
+			// The list is already sorted by center camera Z.
+			if (depths[collected_id[j]] >= cutoff) {
+				done = true;
+				break;
+			}
 
 			// Resample using conic matrix (cf. "Surface 
 			// Splatting" by Zwicker et al., 2001)
@@ -399,6 +406,8 @@ renderCUDA(
 	// rendering data to the frame and auxiliary buffers.
 	if (inside) {
 		final_T[pix_id] = T;
+		if (out_transmittance != nullptr)
+			out_transmittance[pix_id] = T;
 		n_contrib[pix_id] = last_contributor;
 		for (int ch = 0; ch < CHANNELS; ch++)
 			out_color[ch * H * W + pix_id] = C[ch] + T * bg_color[ch];
@@ -426,7 +435,7 @@ void FORWARD::render(
 	float* out_color,
 	__half* out_feat,
 	int* out_gaussian_idx,
-	float* out_depth)
+	float* out_depth, const float* proxy_z, float* out_transmittance)
 {
 	renderCUDA<NUM_COLOR_CHANNELS> << <grid, block >> > (
 		ranges,
@@ -443,7 +452,7 @@ void FORWARD::render(
 		out_color,
 		out_feat,
 		out_gaussian_idx,
-		out_depth);
+		out_depth, proxy_z, out_transmittance);
 }
 
 void FORWARD::preprocess(int P, int D, int M,
@@ -470,7 +479,7 @@ void FORWARD::preprocess(int P, int D, int M,
 	float4* conic_opacity,
 	const dim3 grid,
 	uint32_t* tiles_touched,
-	bool prefiltered)
+	bool prefiltered, float z_near, float z_far)
 {
 	preprocessCUDA<NUM_COLOR_CHANNELS> << <(P + 255) / 256, 256 >> > (
 		P, D, M,
@@ -497,6 +506,6 @@ void FORWARD::preprocess(int P, int D, int M,
 		conic_opacity,
 		grid,
 		tiles_touched,
-		prefiltered
+		prefiltered, z_near, z_far
 		);
 }

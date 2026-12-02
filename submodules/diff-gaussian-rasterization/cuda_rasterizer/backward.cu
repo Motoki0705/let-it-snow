@@ -412,6 +412,7 @@ renderCUDA(
 	const float* __restrict__ dL_dpixels,
 	const __half* __restrict__ dL_dfeats,
 	const float* __restrict__ dL_ddepths,
+	const float* __restrict__ dL_dtransmittance,
 	float3* __restrict__ dL_dmean2D,
 	float4* __restrict__ dL_dconic2D,
 	float* __restrict__ dL_dopacity,
@@ -457,13 +458,15 @@ renderCUDA(
 	float accum_rec[C] = { 0 };
 	float dL_dpixel[C];
 	__half dL_dfeat[NUM_FEAT_CHANNELS] = { __float2half(0.0f) };
-	float dL_depth;
+	float dL_depth = 0;
+	const float dL_T = dL_dtransmittance != nullptr && inside ? dL_dtransmittance[pix_id] : 0.f;
 	float accum_depth_rec = 0;
 	if (inside) {
 		for (int i = 0; i < C; i++)
 			dL_dpixel[i] = dL_dpixels[i * H * W + pix_id];
-		for (int i = 0; i < NUM_FEAT_CHANNELS; i++)
-			dL_dfeat[i] = dL_dfeats[i * H * W + pix_id];
+		if (render_features)
+			for (int i = 0; i < NUM_FEAT_CHANNELS; i++)
+				dL_dfeat[i] = dL_dfeats[i * H * W + pix_id];
 		dL_depth = dL_ddepths[pix_id];
 	}
 	bool is_all_loss_zero = true;
@@ -475,7 +478,7 @@ renderCUDA(
 			}
 		}
 		if (is_all_loss_zero) {
-			if (dL_depth != 0) {
+			if (dL_depth != 0 || dL_T != 0) {
 				is_all_loss_zero = false;
 			}
 		}
@@ -615,7 +618,7 @@ renderCUDA(
 				float bg_dot_dpixel = 0;
 				for (int ch = 0; ch < C; ch++)
 					bg_dot_dpixel += bg_color[ch] * dL_dpixel[ch];
-				dL_dalpha += (-T_final / (1.f - alpha)) * bg_dot_dpixel;
+				dL_dalpha += (-T_final / (1.f - alpha)) * (bg_dot_dpixel + dL_T);
 
 
 				// Helpful reusable temporary variables
@@ -733,6 +736,7 @@ void BACKWARD::render(
 	const float* dL_dpixels,
 	const __half* dL_dfeat,
 	const float* dL_ddepth,
+	const float* dL_dtransmittance,
 	float3* dL_dmean2D,
 	float4* dL_dconic2D,
 	float* dL_dopacity,
@@ -753,6 +757,7 @@ void BACKWARD::render(
 		dL_dpixels,
 		dL_dfeat,
 		dL_ddepth,
+		dL_dtransmittance,
 		dL_dmean2D,
 		dL_dconic2D,
 		dL_dopacity,
