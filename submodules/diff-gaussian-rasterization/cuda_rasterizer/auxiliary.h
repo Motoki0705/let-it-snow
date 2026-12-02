@@ -180,7 +180,7 @@ __forceinline__ __device__ bool in_frustum(int idx,
 	const float* viewmatrix,
 	const float* projmatrix,
 	bool prefiltered,
-	float3& p_view, float z_near = 0.2f, float z_far = CUDART_INF_F)
+	float3& p_view, float z_near, float z_far)
 {
 	float3 p_orig = { orig_points[3 * idx], orig_points[3 * idx + 1], orig_points[3 * idx + 2] };
 
