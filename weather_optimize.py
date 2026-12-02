@@ -75,15 +75,14 @@ def match_cfg(guidance, video, loss, grad, scaler, step, before):
         )
 
 
-def compare_vae_stripes(guidance, video, scaler, step, rows, effect):
+def compare_vae_memory(guidance, video, scaler, step, strategy, effect):
     # Lock the sampled latent, diffusion timestep and noise across the pair.
     rng = rng_state()
     samples = []
     try:
-        for stripe_rows in (0, rows):
+        for enabled in (False, True):
             started = monotonic()
-            for conv in guidance.striped_convs:
-                conv.rows = stripe_rows
+            guidance.set_encoder_memory_optimization(enabled)
             restore_rng(rng)
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()
@@ -95,9 +94,10 @@ def compare_vae_stripes(guidance, video, scaler, step, rows, effect):
             print(
                 json.dumps(
                     {
-                        "event": "vae_stripe_trial",
+                        "event": "vae_memory_trial",
                         "effect": effect,
-                        "rows": stripe_rows,
+                        "strategy": strategy,
+                        "enabled": enabled,
                         "seconds": monotonic() - started,
                         "torch_allocated_bytes": torch.cuda.max_memory_allocated(),
                         "torch_reserved_bytes": torch.cuda.max_memory_reserved(),
@@ -107,8 +107,7 @@ def compare_vae_stripes(guidance, video, scaler, step, rows, effect):
             )
             del grad
     finally:
-        for conv in guidance.striped_convs:
-            conv.rows = rows
+        guidance.set_encoder_memory_optimization(True)
         restore_rng(rng)
     (base_latent, base_loss, base_grad), (latent, loss, grad) = samples
     relative_latent = ((base_latent - latent).norm() / base_latent.norm()).item()
@@ -117,9 +116,9 @@ def compare_vae_stripes(guidance, video, scaler, step, rows, effect):
     print(
         json.dumps(
             {
-                "event": "vae_stripe_comparison",
+                "event": "vae_memory_comparison",
                 "effect": effect,
-                "rows": rows,
+                "strategy": strategy,
                 "latent_relative_l2": relative_latent,
                 "rgb_gradient_relative_l2": relative_grad,
                 "rgb_gradient_cosine": cosine,
@@ -131,7 +130,7 @@ def compare_vae_stripes(guidance, video, scaler, step, rows, effect):
     )
     if relative_latent > 0.005 or relative_grad > 0.05 or cosine < 0.999:
         raise ValueError(
-            "Striped VAE did not meet the latent and RGB-gradient parity limits"
+            "VAE memory strategy did not meet the latent and RGB-gradient parity limits"
         )
 
 
@@ -185,6 +184,8 @@ def train(args):
     }
     if args.vae_stripe_rows:
         plan["vae_stripe_rows"] = args.vae_stripe_rows
+    if args.vae_cudnn_layout:
+        plan["vae_cudnn_layout"] = "first_down_block"
     if args.checkpoint.exists() != args.resume:
         raise ValueError("An existing SDS checkpoint requires --resume")
 
@@ -212,7 +213,7 @@ def train(args):
                     "event": "sds_input_preflight",
                     "plan": plan,
                     "checkpoint": str(args.checkpoint),
-                    "parity": args.compare_vae_stripes,
+                    "parity": args.compare_vae_memory,
                     "view_count": len(views),
                 }
             ),
@@ -273,10 +274,13 @@ def train(args):
                     )
                 ]
             )[None]
-        if args.compare_vae_stripes:
-            compare_vae_stripes(
-                guidance, video, scaler, step, args.vae_stripe_rows, effect.name
+        if args.compare_vae_memory:
+            strategy = (
+                "cudnn_layout_first_down_block"
+                if args.vae_cudnn_layout
+                else f"stripes_{args.vae_stripe_rows}"
             )
+            compare_vae_memory(guidance, video, scaler, step, strategy, effect.name)
             return
         before_cfg = rng_state() if args.compare_cfg and step == step_start else None
         loss, grad = guidance.pixel_gradient(video, scaler, step)
@@ -367,18 +371,18 @@ def main(argv):
     )
     p.add_argument("--compare-cfg", action="store_true")
     p.add_argument("--vae-stripe-rows", type=int, default=0)
-    p.add_argument("--compare-vae-stripes", action="store_true")
+    p.add_argument("--vae-cudnn-layout", action="store_true")
+    p.add_argument("--compare-vae-memory", "--compare-vae-stripes", action="store_true")
     p.add_argument("--validate-only", action="store_true")
     args = p.parse_args(argv)
-    if args.vae_stripe_rows < 0 or (args.vae_stripe_rows and args.vae_tiling):
-        p.error("VAE stripe rows must be nonnegative and exclusive with VAE tiling")
-    if args.compare_vae_stripes and not (
+    strategies = (args.vae_stripe_rows, args.vae_tiling, args.vae_cudnn_layout)
+    if args.vae_stripe_rows < 0 or sum(map(bool, strategies)) > 1:
+        p.error("Choose one VAE memory strategy with a nonnegative stripe size")
+    if args.compare_vae_memory and not (
         args.small_fixture
-        and args.vae_stripe_rows
+        and (args.vae_stripe_rows or args.vae_cudnn_layout)
         and not args.compare_cfg
         and args.cfg_execution == "batch"
     ):
-        p.error(
-            "VAE stripe parity requires a small fixture, positive rows and batch CFG"
-        )
+        p.error("VAE parity requires a small fixture, a memory strategy and batch CFG")
     train(args)

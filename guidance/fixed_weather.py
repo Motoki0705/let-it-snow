@@ -11,7 +11,7 @@ from torch.utils.checkpoint import checkpoint
 
 from guidance.cogvideox_guidance import CogVideoXDirectGuidance
 from weather_io import MODEL_ID, MODEL_REVISION, atomic_write
-from weather_vae import StripedConv3d
+from weather_vae import LayoutConv3d, StripedConv3d
 
 
 def configure_vae_frame_batch(vae, frames):
@@ -130,12 +130,21 @@ class FixedWeatherGuidance(CogVideoXDirectGuidance):
         self.pipe.vae.eval().requires_grad_(False)
         self.pipe.transformer.eval().requires_grad_(False)
         configure_vae_frame_batch(self.pipe.vae, self.num_frames)
+        self.stripe_rows = args.vae_stripe_rows
         self.striped_convs = []
+        self.layout_convs = []
         if args.vae_stripe_rows:
             for layer in self.pipe.vae.encoder.modules():
                 if isinstance(layer, CogVideoXCausalConv3d):
                     layer.conv = StripedConv3d(layer.conv, args.vae_stripe_rows)
                     self.striped_convs.append(layer.conv)
+        if args.vae_cudnn_layout:
+            # Only the high-resolution resnets need the bounded cuDNN path.
+            for layer in self.pipe.vae.encoder.down_blocks[0].modules():
+                if isinstance(layer, CogVideoXCausalConv3d):
+                    layer.conv = LayoutConv3d(layer.conv)
+                    self.layout_convs.append(layer.conv)
+            self.set_encoder_memory_optimization(True)
         if args.vae_checkpoint:
             encoder = self.pipe.vae.encoder
             encoder.down_blocks = torch.nn.ModuleList(
@@ -158,6 +167,12 @@ class FixedWeatherGuidance(CogVideoXDirectGuidance):
             self.pipe.transformer.to(self.device)
         # VAE remains on the execution device until input backward has completed.
         self.pipe.vae.to(self.device)
+
+    def set_encoder_memory_optimization(self, enabled):
+        for conv in self.striped_convs:
+            conv.rows = self.stripe_rows if enabled else 0
+        for conv in self.layout_convs:
+            conv.set_channels_last(enabled)
 
     def predict_cfg(self, latents, embeddings, timesteps, rotary):
         if self.offload == "model":

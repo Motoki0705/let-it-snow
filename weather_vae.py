@@ -41,3 +41,25 @@ class StripedConv3d(torch.nn.Module):
                 )
             )
         return torch.cat(bands, dim=-2)
+
+
+class LayoutConv3d(torch.nn.Module):
+    """Select the cuDNN channel-last kernel at a single convolution boundary."""
+
+    def __init__(self, conv):
+        super().__init__()
+        self.conv = conv
+        self.use_channels_last = False
+
+    def set_channels_last(self, enabled):
+        if self.use_channels_last != enabled:
+            memory_format = (
+                torch.channels_last_3d if enabled else torch.contiguous_format
+            )
+            torch.nn.utils.convert_conv3d_weight_memory_format(self.conv, memory_format)
+            self.use_channels_last = enabled
+
+    def forward(self, inputs):
+        output = self.conv(inputs)
+        # Keep the following normalization, pooling and convolutions in the original layout.
+        return output.contiguous() if self.use_channels_last else output
