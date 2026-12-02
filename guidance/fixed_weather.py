@@ -13,6 +13,17 @@ from guidance.cogvideox_guidance import CogVideoXDirectGuidance
 from weather_io import MODEL_ID, MODEL_REVISION, atomic_write
 
 
+def configure_vae_frame_batch(vae, frames):
+    # Diffusers 0.30.3 batches samples in groups of eight by default.
+    # A five-frame diagnostic needs the four-frame compression group.
+    chunk = vae.num_sample_frames_batch_size
+    if 1 < frames < chunk:
+        chunk = vae.config.temporal_compression_ratio
+    if frames > 1 and (frames < chunk or frames % chunk not in (0, 1)):
+        raise ValueError(f"Cannot encode {frames} frames with VAE frame batch {chunk}")
+    vae.num_sample_frames_batch_size = chunk
+
+
 class EncoderStage(torch.nn.Module):
     """Checkpoint a VAE block while passing temporal convolution caches explicitly."""
 
@@ -117,6 +128,7 @@ class FixedWeatherGuidance(CogVideoXDirectGuidance):
             self.pipe.tokenizer = None
         self.pipe.vae.eval().requires_grad_(False)
         self.pipe.transformer.eval().requires_grad_(False)
+        configure_vae_frame_batch(self.pipe.vae, self.num_frames)
         if args.vae_checkpoint:
             encoder = self.pipe.vae.encoder
             encoder.down_blocks = torch.nn.ModuleList(
