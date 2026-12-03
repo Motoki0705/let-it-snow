@@ -14,6 +14,7 @@ from effects import fixed_effect
 from guidance.fixed_weather import FixedWeatherGuidance
 from weather_camera import linear_to_srgb, read_views
 from weather_io import fixed_config, MODEL_ID, MODEL_REVISION, sha256
+from weather_repeatability import MeasuredGuidance, frozen_video, measure
 from weather_state import (
     BASE_LR,
     UPDATES,
@@ -34,6 +35,18 @@ def render_clip(effect, model, view, matrices, background, start, frames):
         state, rgb, t, penalties = effect.render(view, matrices, tick, model, state)
         state = state.detached()
         yield linear_to_srgb(rgb + t * background), penalties
+
+
+@torch.no_grad()
+def render_video(effect, model, view, matrices, background, start, frames):
+    return torch.stack(
+        [
+            rgb
+            for rgb, _ in render_clip(
+                effect, model, view, matrices, background, start, frames
+            )
+        ]
+    )[None]
 
 
 def backward_clip(
@@ -188,6 +201,8 @@ def train(args):
         plan["vae_cudnn_layout"] = "first_down_block"
     if args.checkpoint.exists() != args.resume:
         raise ValueError("An existing SDS checkpoint requires --resume")
+    if args.repeatability_sample and args.repeatability_sample.exists():
+        raise ValueError("An SDS repeatability sample must have a fresh output path")
 
     if args.validate_only:
         for view in views:
@@ -214,6 +229,10 @@ def train(args):
                     "plan": plan,
                     "checkpoint": str(args.checkpoint),
                     "parity": args.compare_vae_memory,
+                    "repeatability_sample": str(args.repeatability_sample)
+                    if args.repeatability_sample
+                    else None,
+                    "repeatability_deterministic": args.repeatability_deterministic,
                     "view_count": len(views),
                 }
             ),
@@ -232,7 +251,10 @@ def train(args):
     scaler = torch.amp.GradScaler("cuda", init_scale=128.0)
     started = monotonic()
     torch.cuda.reset_peak_memory_stats()
-    guidance = FixedWeatherGuidance(args, prompt, height, width)
+    guidance_class = (
+        MeasuredGuidance if args.repeatability_sample else FixedWeatherGuidance
+    )
+    guidance = guidance_class(args, prompt, height, width)
     print(
         json.dumps(
             {
@@ -265,15 +287,42 @@ def train(args):
         )
         matrices, background = view.tensors("cuda"), view.background("cuda")
         optimizer.zero_grad(set_to_none=True)
-        with torch.no_grad():
-            video = torch.stack(
-                [
-                    rgb
-                    for rgb, _ in render_clip(
-                        effect, model, view, matrices, background, start, frames
-                    )
-                ]
-            )[None]
+        if args.repeatability_sample:
+            inputs = {
+                key: value
+                for key, value in plan.items()
+                if key not in {"vae_stripe_rows", "vae_cudnn_layout"}
+            }
+            inputs.update(
+                view=view.id,
+                tick=start,
+                step=step,
+                t5_sha256=sha256(args.embedding_cache),
+            )
+            video = frozen_video(
+                args.repeatability_sample.with_name("frozen-clip.pth"),
+                inputs,
+                lambda: render_video(
+                    effect, model, view, matrices, background, start, frames
+                ),
+            )
+            strategy = "baseline"
+            if args.vae_stripe_rows:
+                strategy = f"stripes_{args.vae_stripe_rows}"
+            elif args.vae_cudnn_layout:
+                strategy = "cudnn_layout_first_down_block"
+            measure(
+                guidance,
+                video,
+                scaler,
+                step,
+                args.repeatability_sample,
+                inputs,
+                strategy,
+                args.repeatability_deterministic,
+            )
+            return
+        video = render_video(effect, model, view, matrices, background, start, frames)
         if args.compare_vae_memory:
             strategy = (
                 "cudnn_layout_first_down_block"
@@ -373,6 +422,8 @@ def main(argv):
     p.add_argument("--vae-stripe-rows", type=int, default=0)
     p.add_argument("--vae-cudnn-layout", action="store_true")
     p.add_argument("--compare-vae-memory", "--compare-vae-stripes", action="store_true")
+    p.add_argument("--repeatability-sample", type=Path)
+    p.add_argument("--repeatability-deterministic", action="store_true")
     p.add_argument("--validate-only", action="store_true")
     args = p.parse_args(argv)
     strategies = (args.vae_stripe_rows, args.vae_tiling, args.vae_cudnn_layout)
@@ -385,4 +436,21 @@ def main(argv):
         and args.cfg_execution == "batch"
     ):
         p.error("VAE parity requires a small fixture, a memory strategy and batch CFG")
+    if args.repeatability_sample and not (
+        args.small_fixture
+        and args.cfg_execution == "batch"
+        and args.stop_after == 1
+        and not any(
+            (args.resume, args.compare_cfg, args.compare_vae_memory, args.vae_tiling)
+        )
+    ):
+        p.error(
+            "Repeatability sampling requires one small batch-CFG step without resume"
+        )
+    if args.repeatability_deterministic and not (
+        args.repeatability_sample and not any(strategies)
+    ):
+        p.error(
+            "Determinism testing requires the unchanged encoder and a repeatability sample"
+        )
     train(args)
