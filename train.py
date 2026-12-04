@@ -11,6 +11,7 @@
 
 import os
 import time
+import json
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -26,7 +27,7 @@ from utils.image_utils import psnr
 from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
 from weather_io import atomic_write
-from weather_state import restore_rng, rng_state
+from weather_state import read_static_checkpoint, restore_rng, rng_state, static_fit_plan
 
 TENSORBOARD_FOUND = False
 
@@ -44,21 +45,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         gaussians.load_ply(_init_ply)
         gaussians.training_setup(opt)
     saved_segment = None
-    plan = {
-        "schema": "fixed_weather_static_fit_v1",
-        "dataset": vars(dataset),
-        "optimization": vars(opt),
-        "pipeline": vars(pipe),
-    }
+    plan = static_fit_plan(dataset, opt, pipe)
     if checkpoint:
         if segment_end is None:
             model_params, first_iter = torch.load(checkpoint)
         else:
-            saved = torch.load(checkpoint, weights_only=True)
-            if not isinstance(saved, dict) or saved.get("plan") != plan:
-                raise ValueError("Static continuation does not match the fit recipe")
-            saved_segment = saved
-            model_params, first_iter = saved["model"], saved["iteration"]
+            saved_segment = read_static_checkpoint(checkpoint, plan, segment_end)
+            model_params, first_iter = saved_segment["model"], saved_segment["iteration"]
         gaussians.restore(model_params, opt)
 
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
@@ -87,7 +80,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         my_feat_decoder.load_state_dict(saved_segment["decoder"])
         decoder_optimizer.load_state_dict(saved_segment["decoder_optimizer"])
         restore_rng(saved_segment["rng"])
-        del saved_segment, saved, model_params
+        del saved_segment, model_params
 
     for iteration in range(first_iter, last_iter + 1):
         if FAULTY_CARD_FLAG:
@@ -312,8 +305,26 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
     parser.add_argument("--start_checkpoint", type=str, default = None)
     parser.add_argument("--weather-segment-end", type=int)
+    parser.add_argument("--validate-weather-resume", action="store_true")
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
+    dataset, optimization, pipeline = lp.extract(args), op.extract(args), pp.extract(args)
+    if args.validate_weather_resume:
+        if args.start_checkpoint is None or args.weather_segment_end is None:
+            parser.error("Static resume validation requires a checkpoint and a segment end")
+        plan = static_fit_plan(dataset, optimization, pipeline)
+        saved = read_static_checkpoint(
+            args.start_checkpoint, plan, args.weather_segment_end, map_location="cpu"
+        )
+        print(json.dumps({
+            "event": "weather_static_resume_preflight",
+            "iteration": saved["iteration"],
+            "segment_end": args.weather_segment_end,
+            "schedule_end": optimization.iterations,
+            "gaussians": len(saved["model"][1]),
+            "remaining_cameras": len(saved["camera_stack"]),
+        }))
+        sys.exit(0)
     
     print("Optimizing " + args.model_path)
 
@@ -323,9 +334,9 @@ if __name__ == "__main__":
     # Start GUI server, configure and run training
     # network_gui.init(args.ip, args.port)
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
-    training(lp.extract(args),
-             op.extract(args),
-             pp.extract(args),
+    training(dataset,
+             optimization,
+             pipeline,
              args.test_iterations,
              args.save_iterations,
              args.checkpoint_iterations,

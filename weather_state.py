@@ -12,6 +12,34 @@ UPDATES = 1000
 BASE_LR = 1e-4
 
 
+def static_fit_plan(dataset, optimizer, pipeline):
+    return {
+        "schema": "fixed_weather_static_fit_v1",
+        "dataset": vars(dataset),
+        "optimization": vars(optimizer),
+        "pipeline": vars(pipeline),
+    }
+
+
+def read_static_checkpoint(path, plan, last_iteration, map_location=None):
+    # Upstream 3DGS stores the xyz learning rate and spatial scale as float64.
+    scalar_globals = [np.core.multiarray.scalar, np.dtype, type(np.dtype(np.float64))]
+    with torch.serialization.safe_globals(scalar_globals):
+        saved = torch.load(path, map_location=map_location, weights_only=True)
+    if not isinstance(saved, dict) or saved.get("plan") != plan:
+        raise ValueError("Static continuation does not match the fit recipe")
+    if (
+        not 0
+        < saved["iteration"]
+        < last_iteration
+        <= plan["optimization"]["iterations"]
+    ):
+        raise ValueError(
+            "Static continuation must advance towards the original schedule"
+        )
+    return saved
+
+
 def diffusion_upper_step(update):
     return 980 - (240 * (update - 1)) // (UPDATES - 1)
 
