@@ -25,10 +25,12 @@ from tqdm import tqdm
 from utils.image_utils import psnr
 from argparse import ArgumentParser, Namespace
 from arguments import ModelParams, PipelineParams, OptimizationParams
+from weather_io import atomic_write
+from weather_state import restore_rng, rng_state
 
 TENSORBOARD_FOUND = False
 
-def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from):
+def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, segment_end=None):
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
     gaussians = GaussianModel(dataset.sh_degree, dataset.distill_feature_dim)
@@ -41,8 +43,22 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         print(f"[finetune] loading init gaussians from {_init_ply}")
         gaussians.load_ply(_init_ply)
         gaussians.training_setup(opt)
+    saved_segment = None
+    plan = {
+        "schema": "fixed_weather_static_fit_v1",
+        "dataset": vars(dataset),
+        "optimization": vars(opt),
+        "pipeline": vars(pipe),
+    }
     if checkpoint:
-        (model_params, first_iter) = torch.load(checkpoint)
+        if segment_end is None:
+            model_params, first_iter = torch.load(checkpoint)
+        else:
+            saved = torch.load(checkpoint, weights_only=True)
+            if not isinstance(saved, dict) or saved.get("plan") != plan:
+                raise ValueError("Static continuation does not match the fit recipe")
+            saved_segment = saved
+            model_params, first_iter = saved["model"], saved["iteration"]
         gaussians.restore(model_params, opt)
 
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
@@ -53,15 +69,27 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     viewpoint_stack = None
     ema_loss_for_log = 0.0
-    progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
+    last_iter = opt.iterations if segment_end is None else segment_end
+    if segment_end is not None and not first_iter < last_iter <= opt.iterations:
+        raise ValueError("Static continuation must advance towards the original schedule")
+    progress_bar = tqdm(range(first_iter, last_iter), desc="Training progress")
     first_iter += 1
     
     FAULTY_CARD_FLAG = False  # my old 3090 crashes when utilization is too high...
 
     my_feat_decoder = skip_feat_decoder(dataset.distill_feature_dim, part_level=False).cuda()
     decoder_optimizer = torch.optim.Adam(my_feat_decoder.parameters(), lr=0.001)
+    if saved_segment is not None:
+        saved_ids = saved_segment["camera_stack"]
+        cameras = {camera.uid: camera for camera in scene.getTrainCameras()}
+        viewpoint_stack = [cameras[uid] for uid in saved_ids]
+        ema_loss_for_log = saved_segment["ema_loss"]
+        my_feat_decoder.load_state_dict(saved_segment["decoder"])
+        decoder_optimizer.load_state_dict(saved_segment["decoder_optimizer"])
+        restore_rng(saved_segment["rng"])
+        del saved_segment, saved, model_params
 
-    for iteration in range(first_iter, opt.iterations + 1):
+    for iteration in range(first_iter, last_iter + 1):
         if FAULTY_CARD_FLAG:
             time.sleep(0.04)  # force a little delay to avoid crashing the GPU
         if network_gui.conn == None:
@@ -155,7 +183,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if iteration % 10 == 0:
                 progress_bar.set_postfix({"Loss": f"{ema_loss_for_log:.{7}f}"})
                 progress_bar.update(10)
-            if iteration == opt.iterations:
+            if iteration == last_iter:
                 progress_bar.close()
 
             # Log and save
@@ -191,6 +219,23 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if (iteration in checkpoint_iterations):
                 print("\n[ITER {}] Saving Checkpoint".format(iteration))
                 torch.save((gaussians.capture(), iteration), scene.model_path + "/chkpnt" + str(iteration) + ".pth")
+            if segment_end is not None and (iteration == last_iter or iteration % 500 == 0):
+                state = {
+                    "plan": plan,
+                    "iteration": iteration,
+                    "model": gaussians.capture(),
+                    "decoder": my_feat_decoder.state_dict(),
+                    "decoder_optimizer": decoder_optimizer.state_dict(),
+                    "camera_stack": [camera.uid for camera in viewpoint_stack],
+                    "ema_loss": ema_loss_for_log,
+                    "rng": rng_state(),
+                }
+                atomic_write(
+                    os.path.join(scene.model_path, "weather-static.pth"),
+                    lambda handle: torch.save(state, handle),
+                )
+                del state
+                print(f"[WEATHER STATIC {iteration}] gaussians={len(gaussians.get_xyz)}", flush=True)
 
 def prepare_output_and_logger(args):    
     if not args.model_path:
@@ -266,6 +311,7 @@ if __name__ == "__main__":
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
     parser.add_argument("--start_checkpoint", type=str, default = None)
+    parser.add_argument("--weather-segment-end", type=int)
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)
     
@@ -284,7 +330,8 @@ if __name__ == "__main__":
              args.save_iterations,
              args.checkpoint_iterations,
              args.start_checkpoint,
-             args.debug_from)
+             args.debug_from,
+             args.weather_segment_end)
 
     # All done
     print("\nTraining complete.")
