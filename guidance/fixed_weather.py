@@ -218,20 +218,14 @@ class FixedWeatherGuidance(CogVideoXDirectGuidance):
                 ]
             if trace:
                 trace.observe("sds.loss", loss)
-            if not torch.isfinite(loss):
-                raise FloatingPointError("Nonfinite Video-SDS loss")
             scaled_loss = scaler.scale(loss)
             if trace:
                 trace.observe("sds.scaled_loss", scaled_loss)
             scaled_loss.backward()
         if trace:
             trace.observe("renderer.rgb_gradient", pixels.grad, phase="backward")
-        if (
-            pixels.grad is None
-            or not torch.isfinite(pixels.grad).all()
-            or not torch.any(pixels.grad)
-        ):
-            raise FloatingPointError(
-                "Missing, all-zero or nonfinite Video-SDS RGB gradient"
-            )
+        if pixels.grad is None:
+            raise RuntimeError("Video-SDS lost the connection to the rendered RGB")
+        # Propagate the scaled RGB gradient to the optimizer parameters.
+        # GradScaler owns the nonfinite check and skip/backoff decision there.
         return loss.detach(), pixels.grad.detach()

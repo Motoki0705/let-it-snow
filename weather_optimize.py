@@ -19,6 +19,7 @@ from weather_repeatability import MeasuredGuidance, frozen_video, measure
 from weather_state import (
     BASE_LR,
     UPDATES,
+    amp_step,
     diffusion_upper_step,
     read_checkpoint,
     restore_rng,
@@ -28,6 +29,14 @@ from weather_state import (
 
 
 NEGATIVE_PROMPT = "blurry, low quality, distorted, artifacts"
+
+
+def finite_or_none(value):
+    return value if np.isfinite(value) else None
+
+
+def gradient_norm(gradient):
+    return None if gradient is None else finite_or_none(gradient.norm().item())
 
 
 def render_clip(effect, model, view, matrices, background, start, frames):
@@ -339,13 +348,7 @@ def train(args):
             compare_vae_memory(guidance, video, scaler, step, strategy, effect.name)
             return
         before_cfg = rng_state() if args.compare_cfg and step == step_start else None
-        try:
-            loss, grad = guidance.pixel_gradient(video, scaler, step)
-        except FloatingPointError:
-            if trace:
-                for name, parameter in model.named_parameters():
-                    trace.observe(f"moving.{name}", parameter.grad, phase="backward")
-            raise
+        loss, grad = guidance.pixel_gradient(video, scaler, step)
         if before_cfg is not None:
             match_cfg(guidance, video, loss, grad, scaler, step, before_cfg)
         reg = backward_clip(
@@ -357,21 +360,9 @@ def train(args):
                 trace.observe(f"moving.{name}", parameter.grad, phase="backward")
         app = model.app_head.weight
         phys = model.phys_head.weight
-        if app.grad is None or phys.grad is None:
-            raise RuntimeError("Video-SDS produced no moving Gaussian gradient")
-        app_norm, phys_norm = app.grad.norm().item(), phys.grad.norm().item()
-        if not np.isfinite([app_norm, phys_norm]).all() or app_norm + phys_norm == 0:
-            raise FloatingPointError(
-                "Video-SDS particle gradients are nonfinite or all zero"
-            )
+        app_norm, phys_norm = gradient_norm(app.grad), gradient_norm(phys.grad)
         weight_before = app.detach().clone()
-        opt_step = optimizer.state[app].get("step", torch.zeros(())).item()
-        previous_scale = scaler.get_scale()
-        scaler.step(optimizer)
-        scaler.update()
-        completed = (
-            optimizer.state[app].get("step", torch.zeros(())).item() == opt_step + 1
-        )
+        previous_scale, next_scale, skipped = amp_step(scaler, optimizer, scheduler)
         updated = not torch.equal(app.detach(), weight_before)
         torch.cuda.synchronize()
         evidence = {
@@ -380,32 +371,28 @@ def train(args):
             "clip_start": start,
             "view": view.id,
             "effect": effect.name,
-            "loss_sds": loss.item(),
-            "weighted_physics_and_appearance": reg,
+            "loss_sds": finite_or_none(loss.item()),
+            "weighted_physics_and_appearance": finite_or_none(reg),
             "timestep_max": guidance.max_step,
             "lr": lr,
             "app_grad_norm": app_norm,
             "motion_grad_norm": phys_norm,
-            "rgb_grad_norm": grad.norm().item() / previous_scale,
+            "rgb_grad_norm": finite_or_none(grad.norm().item() / previous_scale),
+            "rgb_gradient_finite": torch.isfinite(grad).all().item(),
             "scaler_before": previous_scale,
-            "scaler_after": scaler.get_scale(),
-            "optimizer_step": completed,
+            "scaler_after": next_scale,
+            "optimizer_step": not skipped,
             "appearance_weights_changed": updated,
             "torch_allocated_bytes": torch.cuda.max_memory_allocated(),
             "torch_reserved_bytes": torch.cuda.max_memory_reserved(),
             "rss_peak_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
             "seconds": monotonic() - update_start,
         }
-        print(json.dumps(evidence, allow_nan=False), flush=True)
-        if not completed or not updated:
-            raise FloatingPointError(
-                "GradScaler skipped the update or appearance weights did not change"
-            )
-        scheduler.step()
         if step % args.checkpoint_interval == 0 or step == args.stop_after:
             save_checkpoint(
                 args.checkpoint, model, optimizer, scheduler, scaler, plan, step
             )
+        print(json.dumps(evidence, allow_nan=False), flush=True)
 
 
 def main(argv):

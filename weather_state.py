@@ -44,6 +44,16 @@ def diffusion_upper_step(update):
     return 980 - (240 * (update - 1)) // (UPDATES - 1)
 
 
+def amp_step(scaler, optimizer, scheduler):
+    before = scaler.get_scale()
+    scaler.step(optimizer)
+    scaler.update()
+    after = scaler.get_scale()
+    # Upstream advances the schedule on an attempted step, including a skip.
+    scheduler.step()
+    return before, after, after < before
+
+
 def rng_state():
     kind, data, position, have_gaussian, cached_gaussian = np.random.get_state()
     return {
