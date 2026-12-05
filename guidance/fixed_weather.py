@@ -1,5 +1,6 @@
 """Frozen CogVideoX weights and bounded component residency for Video-SDS."""
 
+from contextlib import nullcontext
 from pathlib import Path
 
 import torch
@@ -206,13 +207,25 @@ class FixedWeatherGuidance(CogVideoXDirectGuidance):
             if self.host_activations
             else torch.enable_grad()
         )
-        with context, torch.autocast("cuda", dtype=torch.float16):
-            loss = self(pixels, num_frames=self.num_frames, current_step=step)[
-                "loss_sds_video"
-            ]
-        if not torch.isfinite(loss):
-            raise FloatingPointError("Nonfinite Video-SDS loss")
-        scaler.scale(loss).backward()
+        trace = getattr(self, "sds_tensor_trace", None)
+        layers = trace.vae_layers(self.pipe.vae.encoder) if trace else nullcontext()
+        with layers:
+            if trace:
+                trace.observe("renderer.rgb", video)
+            with context, torch.autocast("cuda", dtype=torch.float16):
+                loss = self(pixels, num_frames=self.num_frames, current_step=step)[
+                    "loss_sds_video"
+                ]
+            if trace:
+                trace.observe("sds.loss", loss)
+            if not torch.isfinite(loss):
+                raise FloatingPointError("Nonfinite Video-SDS loss")
+            scaled_loss = scaler.scale(loss)
+            if trace:
+                trace.observe("sds.scaled_loss", scaled_loss)
+            scaled_loss.backward()
+        if trace:
+            trace.observe("renderer.rgb_gradient", pixels.grad, phase="backward")
         if (
             pixels.grad is None
             or not torch.isfinite(pixels.grad).all()

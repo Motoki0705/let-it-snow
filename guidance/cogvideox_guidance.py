@@ -279,9 +279,15 @@ class CogVideoXDirectGuidance:
         - 'bridge+nfsd': Combined Bridge and NFSD
         """
         noise = torch.randn_like(latents)
+        trace = getattr(self, "sds_tensor_trace", None)
+        if trace:
+            trace.observe("sds.timestep", t)
+            trace.observe("sds.noise", noise)
 
         # Add noise using scheduler's method
         noisy_latents = self.pipe.scheduler.add_noise(latents, noise, t)
+        if trace:
+            trace.observe("sds.noisy_latents", noisy_latents)
 
         with torch.no_grad():
             noisy_latents_unet = noisy_latents.to(self.pipe.transformer.dtype)
@@ -303,6 +309,8 @@ class CogVideoXDirectGuidance:
             v_pred = self.predict_cfg(latent_model_input, text_embeddings, t_input, image_rotary_emb)
 
             v_pred = v_pred.to(torch.float32)
+            if trace:
+                trace.observe("sds.transformer_prediction", v_pred)
 
         # Apply classifier-free guidance
         v_pred_uncond, v_pred_text = v_pred.chunk(2)
@@ -312,6 +320,8 @@ class CogVideoXDirectGuidance:
             v_pred_cfg = v_pred_text + self.guidance_scale * (
                 v_pred_text - v_pred_uncond
             )
+            if trace:
+                trace.observe("sds.cfg_prediction", v_pred_cfg)
             grad = self._compute_sds_grad(latents, v_pred_cfg, noise, t)
 
         elif self.sds_variant == "nfsd":
@@ -349,6 +359,8 @@ class CogVideoXDirectGuidance:
         else:
             grad = torch.nan_to_num(grad)
         grad = grad.to(latents.dtype)
+        if trace := getattr(self, "sds_tensor_trace", None):
+            trace.observe("sds.latent_gradient_after_cast", grad)
 
         return grad
 
@@ -364,6 +376,9 @@ class CogVideoXDirectGuidance:
         """
         alphas_cumprod = self.alphas
         alpha_t = alphas_cumprod[t].view(-1, 1, 1, 1, 1)
+        trace = getattr(self, "sds_tensor_trace", None)
+        if trace:
+            trace.observe("sds.alpha", alpha_t)
         sqrt_alpha_t = alpha_t.sqrt()
         sqrt_one_minus_alpha_t = (1 - alpha_t).sqrt()
 
@@ -378,7 +393,12 @@ class CogVideoXDirectGuidance:
 
         # Apply weighting factor
         w = (1 - alphas_cumprod[t]).view(-1, 1, 1, 1, 1)
+        if trace:
+            trace.observe("sds.weight", w)
+            trace.observe("sds.unweighted_latent_gradient", grad)
         grad = w * grad
+        if trace:
+            trace.observe("sds.weighted_latent_gradient", grad)
 
         return grad
 
@@ -616,9 +636,18 @@ class CogVideoXDirectGuidance:
 
     def encode_sds_latents(self, rgb):
         video_vae = (rgb * 2.0 - 1.0).to(self.pipe.vae.dtype).permute(0, 2, 1, 3, 4)
+        trace = getattr(self, "sds_tensor_trace", None)
+        if trace:
+            trace.watch("vae.input", video_vae)
         posterior = self.pipe.vae.encode(video_vae).latent_dist
+        if trace:
+            trace.watch("vae.posterior_mean", posterior.mean)
+            trace.watch("vae.posterior_std", posterior.std)
         latents = posterior.sample() * self.pipe.vae.config.scaling_factor
-        return latents.permute(0, 2, 1, 3, 4)
+        latents = latents.permute(0, 2, 1, 3, 4)
+        if trace:
+            trace.watch("vae.sampled_latents", latents)
+        return latents
 
     def __call__(
         self,
@@ -680,6 +709,8 @@ class CogVideoXDirectGuidance:
 
         # Use reparameterization trick for loss computation
         target = (latents - grad).detach()
+        if trace := getattr(self, "sds_tensor_trace", None):
+            trace.observe("sds.target", target)
         loss_sds = 0.5 * F.mse_loss(latents, target, reduction="sum") / rgb_BCHW.shape[1]
 
         loss_sds = loss_sds.float()

@@ -13,6 +13,7 @@ import torch
 from effects import fixed_effect
 from guidance.fixed_weather import FixedWeatherGuidance
 from weather_camera import linear_to_srgb, read_views
+from weather_diagnostics import SDSTensorTrace
 from weather_io import fixed_config, MODEL_ID, MODEL_REVISION, sha256
 from weather_repeatability import MeasuredGuidance, frozen_video, measure
 from weather_state import (
@@ -323,6 +324,12 @@ def train(args):
             )
             return
         video = render_video(effect, model, view, matrices, background, start, frames)
+        trace = (
+            SDSTensorTrace(step, view.id, start, scaler.get_scale())
+            if step == args.trace_sds_step
+            else None
+        )
+        guidance.sds_tensor_trace = trace
         if args.compare_vae_memory:
             strategy = (
                 "cudnn_layout_first_down_block"
@@ -332,13 +339,22 @@ def train(args):
             compare_vae_memory(guidance, video, scaler, step, strategy, effect.name)
             return
         before_cfg = rng_state() if args.compare_cfg and step == step_start else None
-        loss, grad = guidance.pixel_gradient(video, scaler, step)
+        try:
+            loss, grad = guidance.pixel_gradient(video, scaler, step)
+        except FloatingPointError:
+            if trace:
+                for name, parameter in model.named_parameters():
+                    trace.observe(f"moving.{name}", parameter.grad, phase="backward")
+            raise
         if before_cfg is not None:
             match_cfg(guidance, video, loss, grad, scaler, step, before_cfg)
         reg = backward_clip(
             effect, model, view, matrices, background, start, frames, grad, loss, scaler
         )
         scaler.unscale_(optimizer)
+        if trace:
+            for name, parameter in model.named_parameters():
+                trace.observe(f"moving.{name}", parameter.grad, phase="backward")
         app = model.app_head.weight
         phys = model.phys_head.weight
         if app.grad is None or phys.grad is None:
@@ -403,6 +419,7 @@ def main(argv):
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--stop-after", type=int, default=UPDATES)
     p.add_argument("--checkpoint-interval", type=int, default=25)
+    p.add_argument("--trace-sds-step", type=int)
     p.add_argument("--resume", action="store_true")
     p.add_argument("--negative-prompt", default=NEGATIVE_PROMPT)
     p.add_argument(
@@ -426,6 +443,8 @@ def main(argv):
     p.add_argument("--repeatability-deterministic", action="store_true")
     p.add_argument("--validate-only", action="store_true")
     args = p.parse_args(argv)
+    if args.trace_sds_step is not None and not 1 <= args.trace_sds_step <= args.stop_after:
+        p.error("The traced SDS step must be within the requested interval")
     strategies = (args.vae_stripe_rows, args.vae_tiling, args.vae_cudnn_layout)
     if args.vae_stripe_rows < 0 or sum(map(bool, strategies)) > 1:
         p.error("Choose one VAE memory strategy with a nonnegative stripe size")
